@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+*.spec
+
+# 虚拟环境
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+
+# 应用数据 / 模型缓存
+*.log
+*.sqlite
+models/
+whisper_cache/
+
+# 系统
+.DS_Store
+Thumbs.db
