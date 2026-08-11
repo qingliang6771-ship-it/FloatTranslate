@@ -281,7 +281,13 @@ class FloatingWindow(QWidget):
             self.hotkey_manager.stop()
         except Exception:  # noqa: BLE001
             pass
+        # 停止翻译线程，避免 QThread 未退出导致崩溃
+        try:
+            self.clipboard_panel.stop()
+        except Exception:  # noqa: BLE001
+            pass
         CONFIG["ui"]["pos_x"] = self.x()
+
         CONFIG["ui"]["pos_y"] = self.y()
         CONFIG["ui"]["width"] = self.width()
         if not self._collapsed:

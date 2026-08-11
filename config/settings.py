@@ -27,12 +27,28 @@ DEFAULT_CONFIG = {
     # ---------- 语音识别 (Step 3) ----------
     "stt": {
         "engine": "faster-whisper",      # faster-whisper / cloud
-        "model_size": "small",           # tiny / base / small / medium / large-v3
+        "model_size": "base",            # tiny / base / small / medium / large-v3
         "device": "cpu",                 # cpu / cuda
         "language": "auto",
-        "vad_threshold": 0.01,           # 语音活动检测阈值（RMS）
+        "vad_threshold": 0.01,           # 语音活动检测阈值（RMS），自适应模式下作为下限
+        "cpu_threads": 0,                # 0 = 自动（min(8, 核数-2)）
         "api_key": "",                   # 云端 Whisper API Key（engine=cloud 时使用）
         "base_url": "https://api.openai.com/v1",
+    },
+    # ---------- 实时字幕流水线 ----------
+    # 这些参数直接决定「说话 → 看见译文」的延迟，调整前建议看会议面板右上角
+    # 的 ⏱ 实测值。详见 audio/recorder.py 的 StreamSegmenter。
+    "realtime": {
+        "partial_enabled": True,         # 渐进式字幕：说话过程中先出临时稿
+        "partial_interval": 1.2,         # 每累积多少秒语音刷新一次临时稿
+        "silence_limit": 0.35,           # 静音多久判定一句结束（越小越快，越易切碎）
+        "max_segment": 8.0,              # 单句上限，不停顿时到点强制断句
+        "preroll": 0.25,                 # 语音起点前多保留一段，避免吞首字
+        "vad_adaptive": True,            # 自适应 VAD：跟踪底噪，嘈杂环境必开
+        "translate_workers": 3,          # 并发翻译线程数
+        "translate_timeout": 12,         # 单次翻译超时（秒）
+        "translate_max_retries": 1,      # 实时链路重试次数（越多越慢）
+        "translate_max_tokens": 512,
     },
     # ---------- 快捷键 ----------
     "hotkeys": {

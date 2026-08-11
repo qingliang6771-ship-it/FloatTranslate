@@ -9,11 +9,14 @@ from engine.mock import MockTranslator
 from engine.openai_compatible import OpenAICompatibleTranslator
 
 
-def create_translator(cfg: dict) -> BaseTranslator:
+def create_translator(cfg: dict, **overrides) -> BaseTranslator:
     """
     根据配置字典创建翻译引擎。
     cfg 结构参考 config.settings.DEFAULT_CONFIG["translate"]。
     未配置 API Key 时自动回退到 MockTranslator，保证 UI 可用。
+
+    :param overrides: 透传给引擎构造函数，实时字幕链路用来收紧
+                      timeout / max_retries / max_tokens（见 audio/pipeline.py）。
     """
     provider = (cfg.get("provider") or "mock").lower()
     api_key = cfg.get("api_key", "")
@@ -34,6 +37,7 @@ def create_translator(cfg: dict) -> BaseTranslator:
         model=cfg.get("model", "deepseek-chat"),
         target_lang=target_lang,
         source_lang=source_lang,
+        **overrides,
     )
 
 

@@ -11,6 +11,8 @@
 音频识别在 AudioWorker(QThread)；翻译在 TranslationDispatcher(QThread)。
 两条流水线均独立于 UI 线程，通过信号回传，不阻塞界面。
 """
+import time
+
 import pyperclip
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
@@ -31,7 +33,17 @@ MODE_ORIG_ONLY = "original"
 
 
 class SubtitleItem(QFrame):
-    """单条字幕（时间戳 + 原文 + 译文），支持按显示模式切换可见性。"""
+    """单条字幕（时间戳 + 原文 + 译文），支持按显示模式切换可见性。
+
+    渐进式字幕下同一行会被多次刷新：先是识别中的临时稿，句末再被定稿覆盖。
+    临时态用暗色 + 斜体 + 尾部省略号标出，让「这行还会变」在视觉上可预期。
+    """
+
+    _ORIG_FINAL = "color:#e6e6e6; font-size:13px;"
+    _ORIG_DRAFT = "color:#9aa0aa; font-size:13px; font-style:italic;"
+    _TRANS_FINAL = "color:#5bd6a0; font-size:13px; font-weight:500;"
+    _TRANS_DRAFT = "color:#3f8e6d; font-size:13px; font-style:italic;"
+    _TRANS_WAIT = "color:#6b7280; font-size:12px; font-style:italic;"
 
     def __init__(self, timestamp: str, original: str, translated: str = "", parent=None):
         super().__init__(parent)
@@ -45,19 +57,27 @@ class SubtitleItem(QFrame):
 
         self.orig_label = QLabel(original)
         self.orig_label.setWordWrap(True)
-        self.orig_label.setStyleSheet("color:#e6e6e6; font-size:13px;")
+        self.orig_label.setStyleSheet(self._ORIG_FINAL)
 
         self.trans_label = QLabel(translated or "翻译中…")
         self.trans_label.setWordWrap(True)
-        self.trans_label.setStyleSheet("color:#5bd6a0; font-size:13px; font-weight:500;")
+        self.trans_label.setStyleSheet(self._TRANS_WAIT if not translated
+                                       else self._TRANS_FINAL)
 
         layout.addWidget(self.ts_label)
         layout.addWidget(self.orig_label)
         layout.addWidget(self.trans_label)
 
-    def set_translation(self, text: str):
-        self.trans_label.setText(text)
-        self.trans_label.setStyleSheet("color:#5bd6a0; font-size:13px; font-weight:500;")
+    def set_original(self, text: str, provisional: bool = False):
+        self.orig_label.setText(f"{text} ···" if provisional else text)
+        self.orig_label.setStyleSheet(self._ORIG_DRAFT if provisional
+                                      else self._ORIG_FINAL)
+
+    def set_translation(self, text: str, provisional: bool = False):
+        self.trans_label.setText(f"{text} ···" if provisional else text)
+        self.trans_label.setStyleSheet(self._TRANS_DRAFT if provisional
+                                       else self._TRANS_FINAL)
+        self.trans_label.setToolTip("")
 
     def set_translation_failed(self, msg: str):
         self.trans_label.setText(f"⚠ 翻译失败")
@@ -84,8 +104,13 @@ class MeetingPanel(QWidget):
         self.is_recording = False
         self._worker = None
         self._dispatcher = None
-        self._records = []            # [{id, time, ts, original, translation}]
+        self._records = []            # [{id, time, ts, original, translation}] 保序供导出
+        self._by_id = {}              # id -> record，避免每次回填线性扫描
         self._items = {}              # id -> SubtitleItem
+        self._orig_rev = {}           # id -> 已应用的原文修订号
+        self._final_rev = {}          # id -> 定稿原文所在的修订号
+        self._trans_rev = {}          # id -> 已应用的译文修订号
+        self._speech_end = {}         # id -> 该句语音结束时刻，用于统计延迟
         self._session_start = None
         self._session_end = None
         self._auto_scroll = True      # 智能自动置底开关
@@ -107,9 +132,14 @@ class MeetingPanel(QWidget):
         self.pause_btn.setEnabled(False)
         self.status_label = QLabel("待机中")
         self.status_label.setStyleSheet("color:#9aa0aa; font-size:11px;")
+        # 端到端延迟 HUD：说完一句 → 该句译文落地的实测耗时
+        self.latency_label = QLabel("")
+        self.latency_label.setStyleSheet("color:#5b9dff; font-size:11px;")
+        self.latency_label.setToolTip("从说完一句话到该句译文显示出来的实测延迟")
         top_row.addWidget(self.record_btn)
         top_row.addWidget(self.pause_btn)
         top_row.addStretch()
+        top_row.addWidget(self.latency_label)
         top_row.addWidget(self.status_label)
 
         # 显示模式 + 音量行
@@ -173,7 +203,6 @@ class MeetingPanel(QWidget):
             self._stop_recording()
 
     def _start_recording(self):
-        import time
         self.is_recording = True
         self._session_start = time.time()
         self._set_record_style(True)
@@ -181,14 +210,19 @@ class MeetingPanel(QWidget):
         self.pause_btn.setEnabled(True)
         self.pause_btn.setText("⏸ 暂停")
 
-        # 翻译流水线（后台线程，限流串行）
-        self._dispatcher = TranslationDispatcher(CONFIG["translate"])
+        # 翻译流水线（后台线程，小并发 + 合并式限流）
+        self._dispatcher = TranslationDispatcher(CONFIG["translate"],
+                                                 CONFIG.get("realtime"))
         self._dispatcher.translated.connect(self._on_translated)
         self._dispatcher.failed.connect(self._on_translate_failed)
         self._dispatcher.start()
 
-        # 音频识别线程
-        self._worker = AudioWorker(stt_cfg=CONFIG["stt"], source="mic")
+        # 音频采集 + 识别（内部再拆两条线程）
+        self._worker = AudioWorker(
+            stt_cfg=CONFIG["stt"], source="mic",
+            vad_threshold=float(CONFIG["stt"].get("vad_threshold", 0.01)),
+            realtime_cfg=CONFIG.get("realtime"),
+        )
         self._worker.transcript.connect(self._on_transcript)
         self._worker.level.connect(self._on_level)
         self._worker.status.connect(self.status_label.setText)
@@ -198,7 +232,6 @@ class MeetingPanel(QWidget):
         self._worker.start()
 
     def _stop_recording(self):
-        import time
         self.is_recording = False
         self._session_end = time.time()
         self._set_record_style(False)
@@ -234,37 +267,81 @@ class MeetingPanel(QWidget):
         self.level_bar.setValue(val)
 
     def _on_transcript(self, item: dict):
-        """STT 出稿：先显示原文，再异步提交翻译。"""
-        rid = item["id"]
-        record = {
-            "id": rid,
-            "time": item["time"],
-            "ts": item["ts"],
-            "original": item["text"],
-            "translation": "",
-        }
-        self._records.append(record)
+        """
+        STT 出稿：原文立刻上屏，再异步提交翻译。
 
-        widget = SubtitleItem(item["time"], item["text"], "")
-        widget.apply_mode(self._display_mode)
-        self.subtitle_layout.addWidget(widget)
-        self._items[rid] = widget
+        同一句会来多次（临时稿 → 定稿），`id` 相同则原地刷新那一行，
+        不新增字幕。`rev` 用于丢弃乱序到达的旧结果。
+        """
+        rid = item["id"]
+        rev = item.get("rev", 0)
+        is_final = item.get("is_final", True)
+        text = item["text"]
+
+        if rev < self._orig_rev.get(rid, -1):
+            return                       # 过期结果，已有更新的原文
+        self._orig_rev[rid] = rev
+        if is_final:
+            self._final_rev[rid] = rev
+        if item.get("speech_end_ts"):
+            self._speech_end[rid] = item["speech_end_ts"]
+
+        record = self._by_id.get(rid)
+        if record is None:
+            record = {
+                "id": rid,
+                "time": item["time"],
+                "ts": item["ts"],
+                "original": text,
+                "translation": "",
+            }
+            self._records.append(record)
+            self._by_id[rid] = record
+
+            widget = SubtitleItem(item["time"], text, "")
+            widget.set_original(text, provisional=not is_final)
+            widget.apply_mode(self._display_mode)
+            self.subtitle_layout.addWidget(widget)
+            self._items[rid] = widget
+        else:
+            record["original"] = text
+            widget = self._items.get(rid)
+            if widget is not None:
+                widget.set_original(text, provisional=not is_final)
+
         self._maybe_autoscroll()
 
         # 异步翻译
         if self._dispatcher is not None:
-            self._dispatcher.submit(rid, item["text"])
+            self._dispatcher.submit(rid, text, rev, is_final)
 
-    def _on_translated(self, rid: int, translation: str):
-        for r in self._records:
-            if r["id"] == rid:
-                r["translation"] = translation
-                break
+    def _on_translated(self, rid: int, translation: str, rev: int):
+        # 并发池的结果可能乱序到达，只接受不比已应用版本更旧的
+        if rev < self._trans_rev.get(rid, -1):
+            return
+        self._trans_rev[rid] = rev
+        # 只有「由定稿原文译出的那一版」才是最终态。不能拿 rev 和最新原文
+        # 修订号比大小——临时译文先于下一次刷新到达时会被误判成定稿。
+        provisional = rev != self._final_rev.get(rid)
+
+        record = self._by_id.get(rid)
+        if record is not None:
+            record["translation"] = translation
         item = self._items.get(rid)
         if item is not None:
-            item.set_translation(translation)
+            item.set_translation(translation, provisional=provisional)
             item.apply_mode(self._display_mode)
+
+        if not provisional:
+            self._report_latency(rid)
         self._maybe_autoscroll()
+
+    def _report_latency(self, rid: int):
+        """把「说完 → 译文上屏」的实测耗时显示出来，用于验证优化是否生效。"""
+        end_ts = self._speech_end.pop(rid, None)
+        if not end_ts:
+            return
+        self.latency_label.setText(f"⏱ {time.time() - end_ts:.1f}s")
 
     def _on_translate_failed(self, rid: int, msg: str):
         item = self._items.get(rid)
@@ -296,7 +373,13 @@ class MeetingPanel(QWidget):
             if child.widget():
                 child.widget().deleteLater()
         self._records.clear()
+        self._by_id.clear()
         self._items.clear()
+        self._orig_rev.clear()
+        self._final_rev.clear()
+        self._trans_rev.clear()
+        self._speech_end.clear()
+        self.latency_label.setText("")
         self.status_label.setText("记录已清空")
 
     # ---------------- 复制 ----------------

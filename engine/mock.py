@@ -15,3 +15,17 @@ class MockTranslator(BaseTranslator):
     def _do_translate(self, text: str) -> str:
         time.sleep(0.3)  # 模拟网络延迟
         return f"[Mock译文 → {self.target_lang}]\n{text}"
+
+    def _do_translate_stream(self, text, on_chunk, cancelled) -> str:
+        """逐字吐出，模拟大模型打字机效果，便于无 Key 时验证流式 UI。"""
+        full = f"[Mock译文 → {self.target_lang}]\n{text}"
+        collected = []
+        for ch in full:
+            if cancelled():
+                from engine.base import TranslationCancelled
+                raise TranslationCancelled()
+            collected.append(ch)
+            on_chunk(ch)
+            time.sleep(0.004)  # 每字微小延迟，模拟流式
+        return "".join(collected)
+

@@ -12,8 +12,8 @@ SettingsDialog：分组配置界面，覆盖翻译 / STT / 快捷键 / UI 四大
 """
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget, QWidget,
-    QLineEdit, QComboBox, QDoubleSpinBox, QPushButton, QLabel, QCheckBox,
-    QDialogButtonBox
+    QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox, QPushButton, QLabel,
+    QCheckBox, QDialogButtonBox
 )
 from PySide6.QtCore import Signal, Qt
 
@@ -46,6 +46,7 @@ class SettingsDialog(QDialog):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_translate_tab(), "翻译")
         self.tabs.addTab(self._build_stt_tab(), "语音识别")
+        self.tabs.addTab(self._build_realtime_tab(), "实时字幕")
         self.tabs.addTab(self._build_hotkey_tab(), "快捷键")
         self.tabs.addTab(self._build_ui_tab(), "界面")
         layout.addWidget(self.tabs)
@@ -120,6 +121,58 @@ class SettingsDialog(QDialog):
         form.addRow(tip)
         return w
 
+    def _build_realtime_tab(self) -> QWidget:
+        """会议字幕延迟相关的参数，效果可在面板右上角 ⏱ 实测值上直接看到。"""
+        w = QWidget()
+        form = QFormLayout(w)
+
+        self.r_partial = QCheckBox("说话过程中先显示临时稿（随后被定稿覆盖）")
+        self.r_adaptive = QCheckBox("自适应 VAD（跟踪环境底噪，嘈杂环境建议开启）")
+
+        self.r_interval = QDoubleSpinBox()
+        self.r_interval.setRange(0.4, 5.0)
+        self.r_interval.setSingleStep(0.1)
+        self.r_interval.setDecimals(1)
+        self.r_interval.setSuffix(" 秒")
+
+        self.r_silence = QDoubleSpinBox()
+        self.r_silence.setRange(0.15, 2.0)
+        self.r_silence.setSingleStep(0.05)
+        self.r_silence.setDecimals(2)
+        self.r_silence.setSuffix(" 秒")
+
+        self.r_max_seg = QDoubleSpinBox()
+        self.r_max_seg.setRange(3.0, 30.0)
+        self.r_max_seg.setSingleStep(1.0)
+        self.r_max_seg.setDecimals(1)
+        self.r_max_seg.setSuffix(" 秒")
+
+        self.r_workers = QSpinBox()
+        self.r_workers.setRange(1, 8)
+
+        self.r_timeout = QSpinBox()
+        self.r_timeout.setRange(3, 60)
+        self.r_timeout.setSuffix(" 秒")
+
+        form.addRow(self.r_partial)
+        form.addRow(self.r_adaptive)
+        form.addRow("临时稿刷新间隔", self.r_interval)
+        form.addRow("断句静音时长", self.r_silence)
+        form.addRow("单句最长时长", self.r_max_seg)
+        form.addRow("并发翻译数", self.r_workers)
+        form.addRow("翻译超时", self.r_timeout)
+
+        tip = QLabel(
+            "断句静音时长越小出字越快，但过小会把一句话切碎；\n"
+            "单句最长时长决定「一直不停顿」时最久多久出一条字幕；\n"
+            "并发翻译数越大越能抗住语速快的场景，但更容易触发 API 频控。\n"
+            "改动在下次「开始收音」时生效。"
+        )
+        tip.setStyleSheet("color:#9aa0aa; font-size:11px;")
+        tip.setWordWrap(True)
+        form.addRow(tip)
+        return w
+
     def _build_hotkey_tab(self) -> QWidget:
         w = QWidget()
         form = QFormLayout(w)
@@ -176,12 +229,21 @@ class SettingsDialog(QDialog):
 
         s = CONFIG["stt"]
         self.s_engine.setCurrentText(s.get("engine", "faster-whisper"))
-        self.s_model.setCurrentText(s.get("model_size", "small"))
+        self.s_model.setCurrentText(s.get("model_size", "base"))
         self.s_device.setCurrentText(s.get("device", "cpu"))
         self.s_language.setText(s.get("language", "auto"))
         self.s_vad.setValue(float(s.get("vad_threshold", 0.01)))
         self.s_base_url.setText(s.get("base_url", ""))
         self.s_api_key.setText(s.get("api_key", ""))
+
+        r = CONFIG.get("realtime", {})
+        self.r_partial.setChecked(bool(r.get("partial_enabled", True)))
+        self.r_adaptive.setChecked(bool(r.get("vad_adaptive", True)))
+        self.r_interval.setValue(float(r.get("partial_interval", 1.2)))
+        self.r_silence.setValue(float(r.get("silence_limit", 0.35)))
+        self.r_max_seg.setValue(float(r.get("max_segment", 8.0)))
+        self.r_workers.setValue(int(r.get("translate_workers", 3)))
+        self.r_timeout.setValue(int(r.get("translate_timeout", 12)))
 
         h = CONFIG["hotkeys"]
         self.h_selection.setText(h.get("selection_translate", "<alt>+s"))
@@ -210,8 +272,16 @@ class SettingsDialog(QDialog):
             "base_url": self.s_base_url.text().strip(),
             "api_key": self.s_api_key.text().strip(),
         })
-        CONFIG["hotkeys"].update({
-            "selection_translate": self.h_selection.text().strip(),
+        CONFIG.setdefault("realtime", {}).update({
+            "partial_enabled": bool(self.r_partial.isChecked()),
+            "vad_adaptive": bool(self.r_adaptive.isChecked()),
+            "partial_interval": float(self.r_interval.value()),
+            "silence_limit": float(self.r_silence.value()),
+            "max_segment": float(self.r_max_seg.value()),
+            "translate_workers": int(self.r_workers.value()),
+            "translate_timeout": int(self.r_timeout.value()),
+        })
+        CONFIG["hotkeys"].update({            "selection_translate": self.h_selection.text().strip(),
             "toggle_window": self.h_toggle.text().strip(),
         })
         CONFIG["ui"].update({
